@@ -145,10 +145,20 @@ def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
+# Route-resolution metadata (v0.8.0) describes routing structure, not behavior.
+# Keeping it out of concept matching means a router variable named adminRouter
+# or a Depends() call does not change which concepts a repository has.
+_RESOLUTION_KEYS = frozenset({
+    "router", "offset", "guards", "inline_handler", "deps", "decorators",
+    "annotations",
+})
+
+
 def _signal_haystack(s: Signal) -> str:
+    values = [v for k, v in s.metadata.items() if k not in _RESOLUTION_KEYS]
     return " ".join(
         str(x).lower()
-        for x in (s.name, s.value, s.file_rel_path, *s.metadata.values())
+        for x in (s.name, s.value, s.file_rel_path, *values)
         if x is not None
     )
 

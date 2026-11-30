@@ -107,10 +107,20 @@ Contradictions:
 - **UNKNOWN** - the surface exists but coverage cannot responsibly decide
 - **NOT_APPLICABLE** - the repository has no surface this claim is about
 
-Four built-in claims ship: route test association, admin authorization, billing
-webhook signatures, and JWT authentication. `dtc verify` leads with what it can
-actually verify in your repository, and when nothing applies it says what would
-make a claim verifiable instead of dead-ending.
+Five built-in claims ship: write route authentication, admin authorization,
+route test association, billing webhook signatures, and JWT authentication.
+`dtc verify` leads with what it can actually verify in your repository, and when
+nothing applies it says what would make a claim verifiable instead of
+dead-ending.
+
+Route claims see routes the way your app serves them. A router mounted with
+`app.use("/admin", requireAdmin, adminRouter)` or FastAPI's
+`include_router(..., dependencies=[Depends(get_current_user)])` is resolved to
+its full path and every guard that runs before it:
+
+```text
+DELETE /admin/users/:id is guarded by requireAdmin (where its router is mounted, src/server.ts:14).
+```
 
 Truth and freshness are separate: when a file behind a verified claim changes,
 the claim goes STALE and names the file.

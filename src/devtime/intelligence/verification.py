@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from devtime import __version__
+from devtime.intelligence import routes as routes_mod
+from devtime.scanner.extractors.base import path_segments
 
 # Statuses
 SUPPORTED = "SUPPORTED"
@@ -195,6 +197,15 @@ BUILTIN_CLAIMS: dict[str, ClaimDefinition] = {
         statement="Administrative routes require an authorization check.",
         category="security",
     ),
+    # v0.8.0: built on route resolution, so a guard applied where a router is
+    # mounted counts the same as one on the route itself.
+    "mutating-routes-authenticated": ClaimDefinition(
+        slug="mutating-routes-authenticated",
+        name="Write Route Authentication",
+        statement="Routes that change state (POST, PUT, PATCH, DELETE) require "
+        "authentication.",
+        category="security",
+    ),
 }
 
 # JWT library names for dependency evidence.
@@ -266,34 +277,9 @@ def _hay(row: sqlite3.Row) -> str:
     )
 
 
-def _is_test_path(path: str) -> bool:
-    low = (path or "").lower().replace("\\", "/")
-    if ".test." in low or ".spec." in low or "_test." in low:
-        return True
-    segments = low.split("/")
-    return any(
-        seg in ("test", "tests", "__tests__", "spec", "specs", "e2e")
-        for seg in segments[:-1]
-    )
-
-
-# Directories whose routes are illustrations or fixtures, not application surface.
-_NON_APP_SEGMENTS = ("examples", "example", "samples", "demo", "demos",
-                     "fixtures", "benchmarks", "docs")
-
-
-def _is_non_app_path(path: str) -> bool:
-    """True for test, example, fixture, and benchmark code.
-
-    A route defined in a test or an example is not part of the application's
-    HTTP surface, so it does not belong in an inventory of routes that ought to
-    have tests (v0.5.1: express reported 142 such "routes", nearly all of them
-    from its own test/ and examples/ directories).
-    """
-    low = (path or "").lower().replace("\\", "/")
-    if _is_test_path(low):
-        return True
-    return any(seg in _NON_APP_SEGMENTS for seg in low.split("/")[:-1])
+# Shared with route resolution (v0.8.0), which must ignore mounts made in tests.
+_is_test_path = routes_mod.is_test_path
+_is_non_app_path = routes_mod.is_non_app_path
 
 
 def _is_billingish(hay: str) -> bool:
@@ -738,6 +724,58 @@ def _verify_jwt_authentication(
 
 
 # --------------------------------------------------------------------------- #
+# Resolved routes (v0.8.0)
+# --------------------------------------------------------------------------- #
+
+_ROUTE_CACHE: tuple[object, list] | None = None
+
+
+def _resolved(rows: list[sqlite3.Row]) -> list[routes_mod.ResolvedRoute]:
+    """Resolve routes once per row set: verify_all evaluates three route claims
+    over the same rows."""
+    global _ROUTE_CACHE
+    if _ROUTE_CACHE is not None and _ROUTE_CACHE[0] is rows:
+        return _ROUTE_CACHE[1]
+    resolved = routes_mod.resolve_routes(rows)
+    _ROUTE_CACHE = (rows, resolved)
+    return resolved
+
+
+def _app_routes(rows: list[sqlite3.Row]) -> list[routes_mod.ResolvedRoute]:
+    # Test, example, and fixture routes are not the application's surface
+    # (v0.7.0: applied to every claim).
+    return [r for r in _resolved(rows) if not _is_non_app_path(r.file)]
+
+
+def _routing_files(rows: list[sqlite3.Row]) -> set[str]:
+    """Application files that define routers or mounts.
+
+    Route claims depend on them as a set: adding a guard or a mount in one of
+    these files can change a result without touching any route file.
+    """
+    return {
+        r["path"]
+        for r in rows
+        if r["kind"] in ("router_def", "route_use") and not _is_non_app_path(r["path"])
+    }
+
+
+def _route_ref(rt: routes_mod.ResolvedRoute, observation: str, strength: str) -> EvidenceRef:
+    return EvidenceRef(
+        path=rt.file,
+        observation=observation,
+        kind="route",
+        strength=strength,
+        start_line=rt.line,
+        sha256=rt.row["sha256"] if rt.row is not None else None,
+    )
+
+
+def _labels(routes: list[routes_mod.ResolvedRoute], limit: int = 6) -> str:
+    return ", ".join(sorted({r.label for r in routes})[:limit])
+
+
+# --------------------------------------------------------------------------- #
 # Route test coverage (v0.5.0)
 # --------------------------------------------------------------------------- #
 
@@ -782,35 +820,35 @@ def _route_tokens(route_path: str) -> list[str]:
 def _verify_route_test_coverage(
     definition: ClaimDefinition, rows: list[sqlite3.Row], scan_id: str
 ) -> VerificationResult:
-    """Verify that HTTP routes have tests importing their implementation.
+    """Verify that HTTP routes have tests requesting or importing them.
 
     v0.5.1 correction: static association is not execution coverage, and a test
     that merely shares a word with a route path proves nothing. Two evidence
-    levels are now distinguished:
+    levels are distinguished:
 
-      import association - a test file imports the route's implementation
-                           module (exact module-stem match, so `users` does not
-                           match `superusers`). This is the only level that can
-                           support the claim.
-      name similarity    - a test name mentions a route segment. Reported as an
-                           unverified suggestion; it can never raise the status.
+      request or import - a test requests the route's path, or imports the
+                          route's implementation module (exact module stem, so
+                          `users` does not match `superusers`). Only this level
+                          can support the claim.
+      name similarity   - a test name mentions a route segment. Reported as an
+                          unverified suggestion; it can never raise the status.
 
-    Route identity keeps the HTTP method, so a test touching GET does not
-    establish anything about POST on the same path.
+    v0.8.0: routes are identified by the path they are SERVED at, so a test
+    requesting /admin/reports matches `router.get("/reports")` mounted at
+    /admin. A path parameter matches any value (/users/42 matches /users/:id),
+    and when a request matches one route exactly, parameter matches for the
+    same request are dropped.
 
-    Absence of tests is missing evidence, never a contradiction.
+    Route identity keeps the HTTP method. Absence of tests is missing evidence,
+    never a contradiction.
     """
-    # Aggregate tests per file: imports + a single blob of test names.
     test_imports: dict[str, set[str]] = {}
-    test_requests: dict[str, set[tuple[str, str]]] = {}
+    test_requests: dict[str, set[tuple]] = {}
     test_blobs: dict[str, list[str]] = {}
     for row in rows:
         if row["kind"] != "test":
             continue
-        try:
-            meta = json.loads(row["metadata_json"] or "{}")
-        except json.JSONDecodeError:
-            meta = {}
+        meta = _meta(row)
         if meta.get("e2e"):
             # E2E specs match by accident (Reality Validation finding); they are
             # weak evidence for concepts and unreliable for route attribution.
@@ -821,12 +859,11 @@ def _verify_route_test_coverage(
             imports.add(str(imp).lower())
         reqs = test_requests.setdefault(path, set())
         for req in meta.get("requests") or []:
-            reqs.add(
-                (
-                    str(req.get("method", "")).upper(),
-                    str(req.get("path", "")).lower().rstrip("/") or "/",
-                )
+            text = str(req.get("path", ""))
+            segments = tuple(
+                (k, t) for k, t in path_segments(text, template=bool(req.get("template")))
             )
+            reqs.add((str(req.get("method", "")).upper(), segments, text))
         test_blobs.setdefault(path, []).append(str(row["name"] or "").lower())
 
     # One joined blob per test file keeps name matching linear in test FILES.
@@ -837,28 +874,19 @@ def _verify_route_test_coverage(
         p: {_module_token(imp) for imp in imports} for p, imports in test_imports.items()
     }
 
-    # Route identity keeps the HTTP method: a test touching GET establishes
-    # nothing about POST on the same path.
-    routes: dict[tuple[str, str, str], sqlite3.Row] = {}
-    excluded_non_app = 0
-    for row in rows:
-        if row["kind"] != "route":
+    routes: dict[tuple[str, str, str], routes_mod.ResolvedRoute] = {}
+    excluded_non_app: set[tuple] = set()
+    for rt in _resolved(rows):
+        if _is_non_app_path(rt.file):
+            excluded_non_app.add((rt.file, rt.line, rt.method, rt.declared_path))
             continue
-        # Routes defined inside tests, examples, or fixtures are not the
-        # application's HTTP surface and must not be counted as untested.
-        if _is_non_app_path(row["path"]):
-            excluded_non_app += 1
-            continue
-        meta = _meta(row)
-        route_path = str(meta.get("path") or row["name"] or "").strip()
-        method = str(meta.get("method") or "ANY").upper()
-        routes.setdefault((row["path"], route_path.lower(), method), row)
+        routes.setdefault((rt.file, rt.method, rt.path.lower()), rt)
 
     if not routes:
         reason = "No application HTTP routes were found in the scanned files."
         if excluded_non_app:
             reason += (
-                f" {excluded_non_app} route(s) were found only in test, example, "
+                f" {len(excluded_non_app)} route(s) were found only in test, example, "
                 "or fixture files, which are not application surface."
             )
         return _not_applicable(
@@ -868,52 +896,73 @@ def _verify_route_test_coverage(
             "Any HTTP route in application code (Express, Next.js, or FastAPI style).",
         )
 
+    # Candidate paths per route, bucketed by length so matching stays cheap.
+    by_length: dict[int, list[tuple]] = {}
+    for key, rt in routes.items():
+        candidates = [rt.segments]
+        declared = tuple((k, t) for k, t in path_segments(rt.declared_path))
+        if (
+            rt.mount == routes_mod.MOUNTED
+            and declared != rt.segments
+            and not _is_prefix_relative(rt.declared_path)
+        ):
+            # A test may mount the router on its own app, at the root.
+            candidates.append(declared)
+        for cand in candidates:
+            by_length.setdefault(len(cand), []).append((key, rt, cand))
+
+    request_reason: dict[tuple, str] = {}
+    for test_path in sorted(test_requests):
+        for method, segments, text in sorted(test_requests[test_path]):
+            hits: dict[tuple, str] = {}
+            for key, rt, cand in by_length.get(len(segments), []):
+                if rt.method not in (method, "ANY"):
+                    continue
+                kind = routes_mod.match_path(cand, segments)
+                if kind and hits.get(key) != "exact":
+                    hits[key] = kind
+            if "exact" in hits.values():
+                hits = {k: v for k, v in hits.items() if v == "exact"}
+            for key in hits:
+                request_reason.setdefault(key, f"{test_path} requests {method} {text}")
+
     associated: list[tuple[str, str, str]] = []  # (impl path, label, reason)
     suggested: list[tuple[str, str, str]] = []  # name similarity only
     unassociated: list[tuple[str, str]] = []
     unresolved: list[tuple[str, str]] = []  # full URL cannot be determined
-    for (impl_path, route_path, method), row in sorted(routes.items()):
-        label = f"{method} {route_path}" if route_path else impl_path
-        token = _module_token(impl_path)
-        reason = ""
-        # Strongest available level: a test that requests this exact endpoint.
-        norm_path = route_path.rstrip("/") or "/"
-        for test_path, reqs in test_requests.items():
-            if (method, norm_path) in reqs or ("ANY", norm_path) in reqs:
-                reason = f"{test_path} requests {method} {route_path}"
-                break
-            if method == "ANY" and any(p == norm_path for _m, p in reqs):
-                reason = f"{test_path} requests {route_path}"
-                break
-        # Next level: a test importing this module.
+    for key in sorted(routes):
+        rt = routes[key]
+        label = f"{rt.method} {rt.path}"
+        reason = request_reason.get(key, "")
+        token = _module_token(rt.file)
         if not reason and token and len(token) >= 3:
-            for test_path, stems in test_import_stems.items():
+            for test_path, stems in sorted(test_import_stems.items()):
                 if token in stems:
                     reason = f"{test_path} imports {token}"
                     break
         if reason:
-            associated.append((impl_path, label, reason))
+            associated.append((rt.file, label, reason))
             continue
         # Name similarity is a suggestion, never support.
         hint = ""
-        segments = _route_tokens(route_path)
+        segments = _route_tokens(rt.literal_path)
         for test_path, blob in test_name_blob.items():
             if segments and any(seg in blob for seg in segments):
                 hint = f"{test_path} mentions '{segments[0]}'"
                 break
         if hint:
-            suggested.append((impl_path, label, hint))
-        # A prefix-relative path ("/" or "/{id}") does not identify a full URL:
-        # the router's mount prefix was not resolved, so this is a gap in the
-        # analysis, not evidence that the route lacks a test.
-        if _is_prefix_relative(route_path):
-            unresolved.append((impl_path, label))
+            suggested.append((rt.file, label, hint))
+        # A path whose prefix DevTime could not resolve does not identify a URL,
+        # so a missing association is a gap in the analysis, not in the tests.
+        if rt.has_runtime_prefix or (
+            rt.mount == routes_mod.UNMOUNTED and _is_prefix_relative(rt.declared_path)
+        ):
+            unresolved.append((rt.file, label))
         else:
-            unassociated.append((impl_path, label))
+            unassociated.append((rt.file, label))
 
     total = len(routes)
     n_assoc = len(associated)
-    n_unresolved = len(unresolved)
     # Evidence shown to the user is bounded; the dependency set used for
     # invalidation is tracked separately and is not capped.
     _EVIDENCE_CAP = 25
@@ -921,7 +970,7 @@ def _verify_route_test_coverage(
     supporting = [
         EvidenceRef(
             path=impl,
-            observation=f"Route {label} has a test importing its implementation "
+            observation=f"Route {label} has a test that requests or imports it "
             f"({reason}).",
             kind="route",
             strength="moderate",
@@ -957,8 +1006,9 @@ def _verify_route_test_coverage(
             )
         if unresolved:
             why.append(
-                f"{n_unresolved} route(s) are declared relative to a router mount "
-                "prefix that DevTime did not resolve, so their full URL is unknown. "
+                f"{len(unresolved)} route(s) have a full URL DevTime could not "
+                "determine: they are declared relative to a router mount prefix it "
+                "did not resolve, or served under a prefix computed at runtime. "
                 "That is a gap in this analysis, not evidence that they lack tests."
             )
             missing.append(
@@ -973,26 +1023,24 @@ def _verify_route_test_coverage(
             + suggested[0][2]
         )
 
-    # Dependencies: every application route file and every test file that was
-    # considered. Editing a test that justified an association must invalidate
-    # the result, which v0.5.x did not do because only route files were stored.
-    dependencies = sorted(
-        {impl for (impl, _p, _m) in routes.keys()}
-        | set(test_name_blob.keys())
-        | set(test_requests.keys())
-    )
+    # Dependencies: every file a route's served path came from, every test file
+    # that was considered, and every routing file. Editing a test that justified
+    # an association must invalidate the result (v0.6.0).
+    dependencies = set(test_name_blob) | set(test_requests) | _routing_files(rows)
+    for rt in routes.values():
+        dependencies |= rt.files
     inventory = _inventory_fingerprint(
-        [f"{m} {p} {impl}" for (impl, p, m) in routes.keys()]
+        [f"{rt.method} {rt.path} {rt.file}" for rt in routes.values()]
     )
 
     limitations = [
-        "Association is established from a test that requests the exact route "
-        "path, or from a test that imports the route's implementation module. A "
-        "test that reaches a route only through a variable URL, a helper, or a "
-        "mounted prefix DevTime cannot resolve is reported as unassociated.",
-        "A static import association is not execution coverage. It does not "
-        "establish that the route ran, that assertions covered its behavior, or "
-        "that the test passes.",
+        "Association is established from a test that requests the route's served "
+        "path (a path parameter matches any value), or from a test that imports "
+        "the route's implementation module. A test that reaches a route only "
+        "through a variable URL or a helper is reported as unassociated.",
+        "A static association is not execution coverage. It does not establish "
+        "that the route ran, that assertions covered its behavior, or that the "
+        "test passes.",
         "End-to-end specs are excluded from attribution because their names match "
         "by accident; a direct request made by an e2e test is not yet resolved.",
         "Coverage follows scanner language support; see LIMITATIONS.md.",
@@ -1015,42 +1063,41 @@ def _verify_route_test_coverage(
         scan_id=scan_id,
         verified_at=_now(),
         engine_version=__version__,
-        dependencies=dependencies,
+        dependencies=sorted(dependencies),
         inventory=inventory,
     )
 
 
 # --------------------------------------------------------------------------- #
-# Admin authorization (v0.5.0)
+# Guard claims: admin authorization (v0.5.0), write route authentication (v0.8.0)
 # --------------------------------------------------------------------------- #
 
 _ADMIN_TOKENS = ("admin", "superuser", "staff", "backoffice", "back-office")
 
-# Authorization: establishes a role or permission decision.
-_AUTHZ_TOKENS = (
-    "requireadmin", "require_admin", "isadmin", "is_admin", "adminonly",
-    "admin_only", "hasrole", "has_role", "requirerole", "require_role",
-    "authorize", "requirepermission", "require_permission", "checkpermission",
-    "check_permission", "haspermission", "has_permission", "rbac", "withadmin",
-    "with_admin", "adminguard", "admin_guard", "ensureadmin", "ensure_admin",
+_GUARD_CHAIN_LIMITATION = (
+    "Guards are resolved along the chain that serves each route: its own "
+    "middleware, router.use() calls before it, the app.use() mount that serves "
+    "its router, and application-wide middleware registered before that mount "
+    "(Express); Depends/Security dependencies on the route decorator, the "
+    "handler's parameters, the APIRouter, include_router, or the FastAPI app "
+    "(FastAPI). A router mount DevTime cannot follow (registered in a loop, "
+    "imported through a path alias, re-exported) leaves a route's chain "
+    "incomplete; it is reported, never assumed protected."
+)
+_UNRESOLVED_STYLE_LIMITATION = (
+    "Next.js route handlers, and routes recorded by a scan from DevTime before "
+    "v0.8.0, have no guard information DevTime can read yet. They are reported "
+    "as unresolved, never as protected. Run dtc scan to refresh an older scan."
 )
 
-# Authentication: establishes identity only. Knowing WHO the caller is does not
-# establish that they are ALLOWED to use an administrative endpoint, so these
-# never satisfy the authorization claim on their own.
-_AUTHN_ONLY_TOKENS = (
-    "requireauth", "require_auth", "isauthenticated", "is_authenticated",
-    "ensureauth", "ensure_auth", "authmiddleware", "auth_middleware",
-    "current_user", "currentuser", "get_current_user", "getcurrentuser",
-    "requirelogin", "require_login", "withauth", "with_auth",
-)
 
-_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
-
-
-def _executable_text(fragment: str) -> str:
-    """Strip comments so commented-out guards cannot become evidence."""
-    return _COMMENT_RE.sub(" ", fragment or "").lower()
+def _guard_dependencies(
+    routes: list[routes_mod.ResolvedRoute], rows: list[sqlite3.Row]
+) -> list[str]:
+    deps = _routing_files(rows)
+    for rt in routes:
+        deps |= rt.files
+    return sorted(deps)
 
 
 def _verify_admin_authorization(
@@ -1059,27 +1106,21 @@ def _verify_admin_authorization(
     """Verify that administrative routes require an authorization check.
 
     Honesty rule for this claim: a missing authorization signal is WEAK, never
-    CONTRADICTED. Authorization can be applied globally, by a decorator, or by a
-    wrapper the scanner cannot see. Telling someone their admin endpoint is
-    unprotected when it is not would destroy the trust this tool is built on.
-    """
-    # Surface detection uses the ROUTE PATH only. A file named permissions.ts is
-    # not evidence about behavior (v0.5.1: it previously was, and produced
-    # SUPPORTED on routes with no guard at all).
-    admin_routes: list[sqlite3.Row] = []
-    for row in rows:
-        if row["kind"] != "route":
-            continue
-        # Test, example, and fixture routes are not the application's surface
-        # (v0.7.0: applied to every claim, not only route test association).
-        if _is_non_app_path(row["path"]):
-            continue
-        meta = _meta(row)
-        route_path = str(meta.get("path") or row["name"] or "").lower()
-        if any(t in route_path for t in _ADMIN_TOKENS):
-            admin_routes.append(row)
+    CONTRADICTED. Authorization can be applied in ways the scanner cannot see.
+    Telling someone their admin endpoint is unprotected when it is not would
+    destroy the trust this tool is built on.
 
-    if not admin_routes:
+    v0.8.0: an administrative route is recognized by the path it is SERVED at,
+    so `router.get("/reports")` mounted at /admin is one; a guard counts
+    wherever it sits in the chain that serves the route.
+    """
+    # Surface detection uses the route path only, never the file name: a file
+    # named permissions.ts is not evidence about behavior (v0.5.1).
+    admin = [
+        rt for rt in _app_routes(rows)
+        if any(t in rt.literal_path for t in _ADMIN_TOKENS)
+    ]
+    if not admin:
         return _not_applicable(
             definition,
             scan_id,
@@ -1087,84 +1128,73 @@ def _verify_admin_authorization(
             "An admin, staff, or back-office route.",
         )
 
-    guarded: list[sqlite3.Row] = []
-    identity_only: list[sqlite3.Row] = []
-    unresolved: list[sqlite3.Row] = []  # no call-site evidence available
-    no_guard: list[sqlite3.Row] = []
-
-    for row in admin_routes:
-        meta = _meta(row)
-        if "handlers" not in meta:
-            # Next.js and other file-based routes have no argument list to read.
-            unresolved.append(row)
-            continue
-        call_site = _executable_text(str(meta.get("handlers") or ""))
-        if any(t in call_site for t in _AUTHZ_TOKENS):
-            guarded.append(row)
-        elif any(t in call_site for t in _AUTHN_ONLY_TOKENS):
-            identity_only.append(row)
+    guarded, identity_only, no_guard, unresolved = [], [], [], []
+    for rt in admin:
+        if rt.mount == routes_mod.UNRESOLVED:
+            unresolved.append(rt)
+        elif rt.authorized:
+            guarded.append(rt)
+        elif rt.authenticated:
+            identity_only.append(rt)
         else:
-            no_guard.append(row)
+            no_guard.append(rt)
 
     supporting = [
-        _ref(
-            r,
-            f"Authorization guard is applied at this route's own call site "
-            f"({str(_meta(r).get('handlers') or '')[:80]}).",
+        _route_ref(
+            rt,
+            f"{rt.method} {rt.path} is guarded by {rt.guard(routes_mod.AUTHZ).describe()}.",
             "strong",
         )
-        for r in guarded[:5]
+        for rt in sorted(guarded, key=lambda r: r.label)[:5]
     ]
 
-    total = len(admin_routes)
+    total = len(admin)
     why = [
         f"{len(guarded)} of {total} administrative route(s) have an authorization "
-        "guard at their own call site."
+        "guard on the route, its router, or the mount that serves it."
     ]
     missing: list[str] = []
-
     if len(guarded) == total:
         status = SUPPORTED
-        why.append("Every detected admin route applies an authorization guard directly.")
+        why.append(
+            "Every detected admin route has an authorization guard in the chain "
+            "that serves it."
+        )
     else:
-        status = WEAK
+        status = WEAK if (no_guard or identity_only) else UNKNOWN
         if identity_only:
             why.append(
                 f"{len(identity_only)} route(s) apply an authentication check but no "
                 "role or permission check. Knowing who the caller is does not "
                 "establish that they may use an administrative endpoint."
             )
-            missing.append(
-                "A role or permission check for: "
-                + ", ".join(sorted({_route_label(r) for r in identity_only})[:6])
-            )
+            missing.append("A role or permission check for: " + _labels(identity_only))
         if no_guard:
             why.append(
-                f"{len(no_guard)} route(s) have no guard at their call site. This is "
-                "missing evidence, not proof that they are unprotected."
+                f"{len(no_guard)} route(s) have no guard on the route, its router, or "
+                "its mount. This is missing evidence, not proof that they are "
+                "unprotected."
             )
-            missing.append(
-                "Authorization evidence for: "
-                + ", ".join(sorted({_route_label(r) for r in no_guard})[:6])
+            missing.append("Authorization evidence for: " + _labels(no_guard))
+        unmounted = [
+            rt for rt in no_guard + identity_only if rt.mount == routes_mod.UNMOUNTED
+        ]
+        if unmounted:
+            why.append(
+                f"{len(unmounted)} of them are declared on a router DevTime did not "
+                "find mounted, so a guard applied where it is mounted would not be "
+                "visible."
             )
         if unresolved:
             why.append(
-                f"{len(unresolved)} route(s) use a routing style whose guard "
-                "association DevTime cannot resolve yet."
+                f"{len(unresolved)} route(s) use a routing style whose guards DevTime "
+                "cannot resolve yet."
             )
-            missing.append(
-                "A resolvable guard association for: "
-                + ", ".join(sorted({_route_label(r) for r in unresolved})[:6])
-            )
-
-    dependencies = sorted({r["path"] for r in admin_routes})
-    inventory = _inventory_fingerprint([_route_label(r) for r in admin_routes])
+            missing.append("A resolvable guard association for: " + _labels(unresolved))
 
     limitations = [
-        "Authorization is established only from a guard applied at the route's own "
-        "call site. Guards applied by a router mount, a server-wide middleware, or "
-        "a framework decorator are not resolved yet and are reported as unresolved, "
-        "never as protected.",
+        _GUARD_CHAIN_LIMITATION,
+        _UNRESOLVED_STYLE_LIMITATION,
         "A WEAK result means DevTime found no connected authorization evidence. It "
         "is never proof that a route is unprotected.",
         "Coverage follows scanner language support; see LIMITATIONS.md.",
@@ -1182,8 +1212,160 @@ def _verify_admin_authorization(
         scan_id=scan_id,
         verified_at=_now(),
         engine_version=__version__,
-        dependencies=dependencies,
-        inventory=inventory,
+        dependencies=_guard_dependencies(admin, rows),
+        inventory=_inventory_fingerprint([rt.label for rt in admin]),
+    )
+
+
+_WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+
+# Routes that must be reachable without a session: you cannot require a login
+# to log in. Matched on whole served-path segments, so /tokens (creating an API
+# token) is not exempt while /token (an OAuth token endpoint) is.
+_PUBLIC_BY_DESIGN_RE = re.compile(
+    r"(?:^|/)(?:log-?in|log-?out|sign-?in|sign-?up|sign-?out|register|registration"
+    r"|token|refresh|refresh[-_]?tokens?|access-token|forgot|forgot[-_]?password"
+    r"|reset[-_]?password|password[-_]?(?:reset|recovery|forgot)|recover|recovery"
+    r"|callback|oauth2?|verify[-_]?email|confirm[-_]?email|health|healthz"
+    r"|healthcheck|ping|magic[-_]?link)(?:/|$)"
+)
+_PUBLIC_BY_DESIGN_DESCRIPTION = (
+    "sign-in, sign-up, tokens, password reset, OAuth callbacks, webhooks, "
+    "health checks"
+)
+
+
+def _public_by_design(rt: routes_mod.ResolvedRoute) -> bool:
+    path = rt.literal_path
+    # Webhooks authenticate the sender by signature, which billing-webhook-
+    # signature verifies; a session guard on them would be a bug.
+    if _PUBLIC_BY_DESIGN_RE.search(path) or "webhook" in path:
+        return True
+    # `/reset/:token` is a password-reset link; `/ai/chat/reset` is not.
+    return path == "/reset" or path.startswith("/reset/")
+
+
+def _verify_mutating_routes_authenticated(
+    definition: ClaimDefinition, rows: list[sqlite3.Row], scan_id: str
+) -> VerificationResult:
+    """Verify that routes which change state require authentication (v0.8.0).
+
+    Any authentication counts, and so does a role or permission check, which
+    implies a known caller. The same honesty rule as admin authorization
+    applies: missing evidence is WEAK, never CONTRADICTED.
+
+    Routes that must be public (sign-in, sign-up, token and password-reset
+    endpoints, OAuth callbacks, webhooks, health checks) are excluded only when
+    they carry no guard, and are always listed so a reader can check the list.
+    """
+    write = [rt for rt in _app_routes(rows) if rt.method in _WRITE_METHODS]
+    if not write:
+        return _not_applicable(
+            definition,
+            scan_id,
+            "No routes that change state (POST, PUT, PATCH, DELETE) were found in "
+            "the scanned files.",
+            "A POST, PUT, PATCH, or DELETE route in application code.",
+        )
+    exempt = [rt for rt in write if not rt.authenticated and _public_by_design(rt)]
+    exempt_ids = {id(rt) for rt in exempt}
+    counted = [rt for rt in write if id(rt) not in exempt_ids]
+    exempt_line = (
+        f"{len(exempt)} route(s) are public by design ({_PUBLIC_BY_DESIGN_DESCRIPTION}) "
+        f"and are not counted: {_labels(exempt)}."
+    )
+    if not counted:
+        result = _not_applicable(
+            definition,
+            scan_id,
+            "The only write routes found are public by design.",
+            "A POST, PUT, PATCH, or DELETE route that is not a sign-in, sign-up, "
+            "token, password-reset, webhook, or health endpoint.",
+        )
+        result.why.insert(1, exempt_line)
+        return result
+
+    authenticated, no_guard, unresolved = [], [], []
+    for rt in counted:
+        if rt.mount == routes_mod.UNRESOLVED:
+            unresolved.append(rt)
+        elif rt.authenticated:
+            authenticated.append(rt)
+        else:
+            no_guard.append(rt)
+
+    supporting = []
+    for rt in sorted(authenticated, key=lambda r: r.label)[:6]:
+        g = rt.guard(routes_mod.AUTHN) or rt.guard(routes_mod.AUTHZ)
+        supporting.append(
+            _route_ref(rt, f"{rt.method} {rt.path} is authenticated by {g.describe()}.",
+                       "strong")
+        )
+
+    total = len(counted)
+    why = [
+        f"{len(authenticated)} of {total} write route(s) require authentication on "
+        "the route, its router, or the mount that serves it."
+    ]
+    missing: list[str] = []
+    if len(authenticated) == total:
+        status = SUPPORTED
+        why.append(
+            "Every detected write route has an authentication or authorization "
+            "guard in the chain that serves it."
+        )
+    else:
+        status = WEAK if no_guard else UNKNOWN
+        if no_guard:
+            why.append(
+                f"{len(no_guard)} route(s) have no authentication guard on the route, "
+                "its router, or its mount. This is missing evidence, not proof that "
+                "they are unprotected."
+            )
+            missing.append("Authentication evidence for: " + _labels(no_guard, 8))
+            unmounted = [rt for rt in no_guard if rt.mount == routes_mod.UNMOUNTED]
+            if unmounted:
+                why.append(
+                    f"{len(unmounted)} of them are declared on a router DevTime did "
+                    "not find mounted, so a guard applied where it is mounted would "
+                    "not be visible."
+                )
+        if unresolved:
+            why.append(
+                f"{len(unresolved)} route(s) use a routing style whose guards DevTime "
+                "cannot resolve yet."
+            )
+            missing.append("A resolvable guard association for: " + _labels(unresolved))
+    if exempt:
+        why.append(exempt_line)
+
+    limitations = [
+        _GUARD_CHAIN_LIMITATION,
+        "An authentication check written inside a named handler function is not "
+        "read; one written inline in the route's handler is.",
+        "Routes named like public endpoints are excluded only when no guard was "
+        "found on them, and are listed above. Check that list: a sensitive route "
+        "with such a name would be excluded too.",
+        _UNRESOLVED_STYLE_LIMITATION,
+        "A WEAK result means DevTime found no connected authentication evidence. It "
+        "is never proof that a route is unprotected.",
+        "Coverage follows scanner language support; see LIMITATIONS.md.",
+    ]
+    return VerificationResult(
+        claim_slug=definition.slug,
+        claim_name=definition.name,
+        statement=definition.statement,
+        status=status,
+        why=why,
+        supporting=supporting,
+        contradictions=[],
+        missing=missing,
+        limitations=limitations,
+        scan_id=scan_id,
+        verified_at=_now(),
+        engine_version=__version__,
+        dependencies=_guard_dependencies(write, rows),
+        inventory=_inventory_fingerprint([rt.label for rt in write]),
     )
 
 
@@ -1212,6 +1394,7 @@ _EVALUATORS = {
     "jwt-authentication": _verify_jwt_authentication,
     "route-test-coverage": _verify_route_test_coverage,
     "admin-authorization": _verify_admin_authorization,
+    "mutating-routes-authenticated": _verify_mutating_routes_authenticated,
 }
 
 

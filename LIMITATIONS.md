@@ -33,8 +33,9 @@ do. Read this before trusting any single output.
 ## 3. Framework coverage limitations
 
 - DevTime is currently strongest on repositories that resemble its fixtures:
-  **TypeScript / JavaScript (Express, named routers, Next.js App Router)** and
-  **Python (FastAPI-style routes, Celery-style workers)**.
+  **TypeScript / JavaScript (Express routers and mounts, `router.route()`
+  chains, Next.js App Router)** and **Python (FastAPI routers, `include_router`,
+  `Depends`; Celery-style workers)**.
 - Frameworks **not** yet parsed include NestJS, Django, Flask, Rails, Spring, Go
   HTTP frameworks, and many others. On these, detection degrades to weak,
   dependency-level evidence (and DevTime should say so via uncertainty).
@@ -72,18 +73,49 @@ do. Read this before trusting any single output.
 
 ## 6b. Verification limitations (experimental)
 
-- Four built-in claims (route-test-coverage, admin-authorization,
-  billing-webhook-signature, jwt-authentication). User-defined claims are not
-  supported yet, deliberately.
-- Route test association accepts a test that requests the exact route path or
+- Five built-in claims (route-test-coverage, admin-authorization,
+  mutating-routes-authenticated, billing-webhook-signature, jwt-authentication).
+  User-defined claims are not supported yet, deliberately.
+- Route test association accepts a test that requests the route's served path or
   imports the route's implementation. It is still a static association, not
-  execution coverage. Tests that build URLs dynamically (an f-string or a
-  settings variable) and routes declared relative to an unresolved router mount
-  prefix are reported as unresolved rather than untested.
-- Admin authorization is established only from a guard at the route's own call
-  site. Guards applied by a router mount, a server-wide middleware, or a
-  framework decorator are reported as unresolved. WEAK means DevTime found no
+  execution coverage. A request built from a variable or a helper is not
+  resolved; a route whose full URL DevTime could not determine is reported as
+  unresolved rather than untested.
+- Guards are resolved along the chain that serves a route (v0.8): the route's own
+  middleware, `router.use(...)` before it, the mount that serves its router, and
+  application-wide middleware registered before that mount for Express;
+  `Depends`/`Security` on the route, its parameters, its `APIRouter`,
+  `include_router`, and the app for FastAPI. WEAK means DevTime found no
   connected evidence, never that a route is confirmed unprotected.
+
+## 6c. Route resolution limitations (v0.8)
+
+- Express mounts are followed through relative ESM and CommonJS imports. A path
+  alias (`@/routes/admin`, tsconfig `paths`), a re-export through an index file,
+  or a router produced by a function call (`makeRouter()`) is not followed; its
+  routes are reported as declared on an unmounted router, and a guard applied at
+  that mount is not visible.
+- Mounts registered in a loop are resolved only for the common shape of a
+  `forEach` over an array literal of `{ path, route }` objects in the same file.
+- FastAPI `include_router` targets are resolved through `from ... import`
+  statements. A router reassigned to another variable (`router = admin_router`)
+  or re-exported from a package `__init__.py` is not followed.
+- A prefix computed at runtime is kept as an expression such as
+  `{settings.API_V1_STR}`, not evaluated. Two different expressions are never
+  assumed to be equal.
+- Guards are recognized by the name of the middleware or dependency they call.
+  A custom guard with an unusual name (`gatekeeper`) is not recognized, and a
+  middleware named like a guard is trusted to behave like one. Known attach-only
+  middleware (`passport.session()`, `clerkMiddleware()`, `auth.optional`, an
+  Express `currentUser`) is not counted as authentication.
+- A check written inside a named handler function is not read. A check written
+  inline in the route's handler is, when it calls an explicit check such as
+  `isAdmin(...)` or `hasRole(...)`.
+- Next.js route handlers, NestJS guards, Flask blueprints, and Django views are
+  not resolved yet. Next.js write routes make the write-route claim UNKNOWN.
+- Routes named like public endpoints (login, signup, token, password reset,
+  OAuth callback, webhook, health) are excluded from the write-route claim when
+  no guard was found on them. They are always listed so a reader can check them.
 - Billing webhook signature verification is connected per handler by file.
   Verification reached through an imported helper is not resolved yet.
 - Verification is rule-driven over scanner signals; it inherits every scanner
@@ -99,7 +131,7 @@ do. Read this before trusting any single output.
   discuss a technology (for example DevTime's own release notes about its JWT
   claim) can show that claim as WEAK rather than NOT_APPLICABLE.
 
-## 6c. Change review limitations (v0.7)
+## 6d. Change review limitations (v0.7)
 
 - `dtc review` compares commits. Uncommitted changes are not part of either
   snapshot; the review warns when they exist.

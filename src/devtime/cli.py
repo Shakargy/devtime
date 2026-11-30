@@ -277,6 +277,9 @@ def _print_nothing_verifiable() -> None:
     console.print("Built-in claims become verifiable when a repository has:")
     console.print("  - HTTP routes and tests (route-test-coverage)")
     console.print("  - admin, staff, or back-office routes (admin-authorization)")
+    console.print(
+        "  - POST, PUT, PATCH, or DELETE routes (mutating-routes-authenticated)"
+    )
     console.print("  - JWT usage or a JWT dependency (jwt-authentication)")
     console.print("  - billing webhooks or a payment provider (billing-webhook-signature)")
     console.print("")
