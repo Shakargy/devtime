@@ -26,15 +26,28 @@ _IMPORT_RE = re.compile(
 # `client.post("/items")`, fetch-style helpers. Only literals that look like a
 # URL path count, so `map.get("key")` is not mistaken for a request (v0.6.0).
 _REQUEST_RE = re.compile(
-    r"""\.(get|post|put|patch|delete|head|options)\(\s*['"](/[^'"]*)['"]""",
+    r"""\.(get|post|put|patch|delete|head|options)\(\s*"""
+    r"""(?:(['"])(/[^'"]*)\2"""  # "/users"
+    r"""|f(['"])((?:/|\{)[^'"]*)\4"""  # f"{settings.API_V1_STR}/users/" (v0.8.0)
+    r"""|`(/[^`]*)`)""",  # `/users/${id}` (v0.8.0)
     re.I,
 )
+_TEMPLATE_HOLE_RE = re.compile(r"\$\{([^}]*)\}")
 
 
 def _extract_requests(text: str) -> list[dict]:
     seen: list[dict] = []
     for match in _REQUEST_RE.finditer(text):
-        entry = {"method": match.group(1).upper(), "path": match.group(2)}
+        entry = {"method": match.group(1).upper()}
+        if match.group(3) is not None:
+            entry["path"] = match.group(3)
+        else:
+            # A templated URL keeps its holes as {expr}, so a test requesting
+            # f"{settings.API_V1_STR}/users/" can match a route served under
+            # the prefix settings.API_V1_STR without DevTime knowing its value.
+            raw = match.group(5) if match.group(5) is not None else match.group(6)
+            entry["path"] = _TEMPLATE_HOLE_RE.sub(r"{\1}", raw)
+            entry["template"] = True
         if entry not in seen:
             seen.append(entry)
     return seen[:50]

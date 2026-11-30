@@ -68,28 +68,111 @@ NOT_APPLICABLE matters as much as the others. A repository with no billing code
 is not "unknown" for a billing claim; the claim simply does not apply, and saying
 so plainly is more useful than an ominous UNKNOWN.
 
+## Routes as the application serves them (v0.8)
+
+Real applications rarely declare a route with its full URL and its guard on one
+line. They mount routers under prefixes and apply guards at the mount:
+
+```typescript
+app.use(requireAuth);
+app.use("/admin", requireAdmin, adminRouter);   // routes/admin.ts: router.get("/users", ...)
+```
+
+```python
+api_router.include_router(users.router, dependencies=[Depends(get_current_user)])
+app.include_router(api_router, prefix=settings.API_V1_STR)
+```
+
+Route claims resolve each route along the chain that serves it, and compose:
+
+- **the served path**: mount prefixes + router prefix + declared path, so
+  `router.get("/users")` mounted at `/admin` is `GET /admin/users`. A prefix
+  computed at runtime (`settings.API_V1_STR`) is kept as `{settings.API_V1_STR}`
+  rather than guessed;
+- **every guard that runs first**: the route's own middleware, `router.use(...)`
+  calls before it, guards passed to the mount, and application-wide middleware
+  registered before that mount (Express, where order matters); `Depends` and
+  `Security` dependencies on the route decorator, the handler's parameters
+  (including `Annotated` aliases such as `CurrentUser`), the `APIRouter`,
+  `include_router`, and the `FastAPI` app;
+- **the files the answer depends on**, so editing only the file that mounts a
+  router makes a result about its routes STALE.
+
+Express mounts are followed through ESM and CommonJS imports, default and named
+exports, chained routers (`Router().use(a).use(b)`), `router.route(path).post(...)`
+chains, and mounts registered in a loop over an array of `{ path, route }`
+literals. A mount DevTime cannot follow (a path alias such as `@/routes`, a
+re-export, a router built by a function call) leaves the route **unmounted**,
+which is reported and never treated as protected. Mounts made inside tests,
+examples, and fixtures are ignored.
+
+A guard is recognized by the name of the middleware or dependency it calls,
+never by its arguments: `validate(authValidation.register)` is validation.
+Middleware that attaches an identity without rejecting anyone
+(`passport.session()`, `clerkMiddleware()`, `auth.optional`, an Express
+`currentUser`) is not authentication. The handler's name is never a guard; an
+explicit check written inside an inline handler is.
+
 ## Built-in claims
 
 - **route-test-coverage** (id kept for compatibility; now presented as *Route
   Test Association*) - "HTTP routes are referenced by tests that request or
-  import them." Two evidence levels are accepted: a test that requests the exact
-  route path (supertest, FastAPI TestClient), or a test that imports the route's
-  implementation module, matched on exact module stems so `users` does not match
-  `superusers`. Route identity keeps the HTTP method, so a GET test establishes
-  nothing about POST on the same path. A test that merely shares a word with a
-  route path is reported as an unverified suggestion and can never raise the
-  status. Routes declared relative to an unresolved mount prefix are reported as
+  import them." Two evidence levels are accepted: a test that requests the
+  route's served path (supertest, FastAPI TestClient), or a test that imports
+  the route's implementation module, matched on exact module stems so `users`
+  does not match `superusers`. A path parameter matches any value
+  (`/users/42` matches `/users/:id`), and when a request matches one route
+  exactly, it is not also credited to a parameterized one. Requests built from
+  f-strings and template literals keep their placeholders, so
+  `client.get(f"{settings.API_V1_STR}/items/")` matches a route served under that
+  prefix. Route identity keeps the HTTP method. A test that merely shares a word
+  with a route path is reported as an unverified suggestion and can never raise
+  the status. A route whose full URL DevTime could not determine is reported as
   unresolved rather than untested. Routes defined in test, example, or fixture
   files are excluded from the inventory. A static association is not execution
   coverage.
 - **admin-authorization** (v0.5) - "Administrative routes require an
-  authorization check." Authorization is established only from a guard applied at
-  the route's own call site. Authentication is not authorization: `requireAuth`
-  establishes identity, not permission. Guards that are imported but unused,
-  named in a comment, named in a string, or applied to a different route in the
-  same file are not evidence. Guards applied by a router mount or a server-wide
-  middleware are reported as unresolved, never as protected. A missing signal is
-  WEAK, never CONTRADICTED.
+  authorization check." An administrative route is recognized by its served
+  path, so `/reports` mounted at `/admin` is one. Authorization counts wherever
+  it sits in the chain that serves the route. Authentication is not
+  authorization: `requireAuth` establishes identity, not permission. Guards that
+  are imported but unused, named in a comment, named in a string, or applied to a
+  different route are not evidence. A missing signal is WEAK, never
+  CONTRADICTED. When the only routes left unguarded are ones whose guards DevTime
+  cannot read yet (Next.js route handlers), the status is UNKNOWN.
+- **mutating-routes-authenticated** (v0.8, *Write Route Authentication*) -
+  "Routes that change state (POST, PUT, PATCH, DELETE) require authentication."
+  Any authentication guard in the serving chain counts, and so does an
+  authorization guard. Routes that must be reachable without a session
+  (sign-in, sign-up, token and password-reset endpoints, OAuth callbacks,
+  webhooks, health checks) are excluded only when no guard was found on them,
+  and are always listed by name so a reader can check the list. A missing guard
+  is WEAK, never CONTRADICTED; Next.js route handlers make the result UNKNOWN.
+
+Example, for an Express app that mounts its auth routes and one export endpoint
+before `app.use(requireAuth)`:
+
+```text
+Write Route Authentication
+Claim: Routes that change state (POST, PUT, PATCH, DELETE) require authentication.
+Status: WEAK
+
+Why:
+  - 3 of 4 write route(s) require authentication on the route, its router, or the
+    mount that serves it.
+  - 1 route(s) have no authentication guard on the route, its router, or its mount.
+    This is missing evidence, not proof that they are unprotected.
+  - 3 route(s) are public by design (...) and are not counted: POST /auth/login
+    (src/routes/auth.ts), POST /auth/signup (src/routes/auth.ts), POST
+    /webhooks/stripe (src/server.ts).
+
+Supporting evidence:
+  - src/routes/orders.ts:3  [strong]
+      POST /orders is authenticated by requireAuth (application-wide, src/server.ts:12).
+
+Missing evidence:
+  - Authentication evidence for: POST /exports (src/server.ts)
+```
 - **billing-webhook-signature** - "Incoming billing webhooks verify the payment
   provider's signature." Verification is connected per handler: a signature call
   must appear in the handler's own file. A helper elsewhere in the repository -
@@ -224,7 +307,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install "devtime-ei==0.7.0"
+      - run: pip install "devtime-ei==0.8.0"
       - run: |
           dtc review --base "origin/${GITHUB_BASE_REF}" \
             --format markdown --json-out devtime-review.json >> "$GITHUB_STEP_SUMMARY"
@@ -254,15 +337,17 @@ needs only read access and no secrets.
 - Heuristic scanner: evidence comes from static patterns, not execution.
 - Signature verification is recognized for known provider patterns
   (e.g. Stripe `constructEvent`); custom schemes may not be detected.
-- Four built-in claims. User-defined claims are deliberately not
+- Five built-in claims. User-defined claims are deliberately not
   supported yet: the claim model must earn trust before it grows a
   configuration language.
 - Coverage follows scanner language support; see [LIMITATIONS.md](LIMITATIONS.md).
 
 ## Where this is going
 
-Next candidates, in order: language coverage beyond the current TypeScript and
-Python focus (Go repositories currently produce no routes at all), more built-in
-claims over well-covered domains, and machine-readable claim impact in risk
-output. User-defined claims come after built-in claims prove trustworthy on real
-repositories.
+Next candidates, in order: reviewing uncommitted changes (and exposing review to
+coding agents over MCP), team-defined route policies built on route resolution
+("everything under /billing needs requireAuth"), guards inside Next.js route
+handlers, and signature verification reached through an imported helper. Then
+language coverage beyond the current TypeScript and Python focus (Go
+repositories currently produce no routes at all). Open-ended user-defined claims
+come after the built-in ones prove trustworthy on real repositories.

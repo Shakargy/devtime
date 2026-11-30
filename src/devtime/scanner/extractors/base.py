@@ -6,6 +6,8 @@ be typed.
 
 from __future__ import annotations
 
+import bisect
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,6 +118,101 @@ def code_only(text: str, language: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def line_locator(text: str):
+    """A function mapping a character offset in ``text`` to its 1-based line.
+
+    Built once per file. Counting newlines from the start for every signal is
+    quadratic on a large file (a 400 KB bundle spent half its time there).
+    """
+    starts = [m.end() for m in re.finditer("\n", text)]
+    return lambda offset: bisect.bisect_right(starts, offset) + 1
+
+
+_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+
+
+def balanced_end(code: str, open_idx: int, limit: int = 4000) -> int:
+    """Index of the bracket that closes the one at ``open_idx``, or -1.
+
+    ``code`` must be ``code_only`` output, so brackets inside strings and
+    comments cannot unbalance the walk. Gives up after ``limit`` characters.
+    """
+    opener = code[open_idx]
+    closer = _CLOSERS[opener]
+    depth = 0
+    end = min(len(code), open_idx + limit)
+    for i in range(open_idx, end):
+        ch = code[i]
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def split_top_level(code: str, raw: str | None = None) -> list[tuple[int, int]]:
+    """Spans of the comma-separated items at nesting depth 0, trimmed.
+
+    ``code`` must be ``code_only`` output. Because ``code_only`` preserves
+    offsets, the same spans slice the original text. Pass that original as
+    ``raw``: a string-literal argument is blank in ``code``, and trimming it
+    there would drop it and shift every argument after it.
+    """
+    text = code if raw is None else raw
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(code):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            spans.append((start, i))
+            start = i + 1
+    spans.append((start, len(code)))
+    out: list[tuple[int, int]] = []
+    for s, e in spans:
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+        if s < e:
+            out.append((s, e))
+    return out
+
+
+_PLACEHOLDER_RE = re.compile(r"^\{([^{}]+)\}$")
+
+
+def path_segments(path: str, *, template: bool = False) -> list[list[str]]:
+    """Split a route path into typed segments (v0.8.0).
+
+    Each segment is ``[type, text]`` (lists, so the result is JSON-friendly):
+      lit    a literal segment, e.g. "admin"
+      param  a path parameter: ":id", "{item_id}", "[slug]", "<int:id>"
+      expr   a value computed at runtime, e.g. "settings.API_V1_STR"
+
+    With ``template=True`` the path came from an f-string or template literal,
+    so a ``{...}`` segment is an expression, not a path parameter.
+    """
+    out: list[list[str]] = []
+    for seg in (path or "").replace("\\", "/").split("/"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        holder = _PLACEHOLDER_RE.match(seg)
+        if template and "{" in seg:
+            out.append(["expr", holder.group(1).strip() if holder else seg])
+        elif seg.startswith(":") or seg.startswith("[") or seg.startswith("<") or holder:
+            out.append(["param", seg])
+        else:
+            out.append(["lit", seg])
+    return out
 
 
 def classify_jwt_purpose(text: str, rel_path: str) -> str:
